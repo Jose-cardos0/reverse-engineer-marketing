@@ -26,7 +26,45 @@ export function founderOf(text: string, brand: string): boolean {
     }
   return false;
 }
-const WEIGHT: Record<FounderHint["source"], number> = { wikidata: 3, jsonld: 3, linkedin_search: 2, google_snippet: 2, website_text: 1, site_link: 1, appstore_seller: 1 };
+const WEIGHT: Record<FounderHint["source"], number> = { wikidata: 3, jsonld: 3, linkedin_search: 2, google_snippet: 2, ad_account: 2, website_text: 1, site_link: 1, appstore_seller: 1 };
+/** Name-search sources that collide when other companies share the brand name. */
+const NAME_SEARCH: FounderHint["source"][] = ["linkedin_search", "google_snippet"];
+
+export interface MergeOptions {
+  /** Brand name is shared (many same-name pages): name-search hits count as weak until something else backs them. */
+  ambiguous?: boolean;
+}
+
+/** Shared brand names make search hits unreliable; namesakes counted when the Meta page was resolved. */
+export const isAmbiguous = (namesakes: number | undefined) => (namesakes ?? 0) >= 2;
+
+const weight = (src: FounderHint["source"], o: MergeOptions) => (o.ambiguous && NAME_SEARCH.includes(src) ? 1 : WEIGHT[src]);
+const confidenceOf = (score: number): Founder["confidence"] => (score >= 3 ? "high" : score === 2 ? "medium" : "low");
+
+/**
+ * A founder whose surname is in the name of the account paying for the ads
+ * ("Johnathan Sack" ↔ "Sack Consulting Inc") is very likely the right person.
+ */
+export function adAccountHints(hints: FounderHint[], advertisers: string[], url?: string): FounderHint[] {
+  const out: FounderHint[] = [];
+  for (const h of hints) {
+    const last = h.name.normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim().split(/\s+/).pop() ?? "";
+    if (last.length < 4) continue;
+    const adv = advertisers.find(a => new RegExp(`(?:^|[^A-Za-z])${last.replace(/[^A-Za-z'-]/g, "")}(?:[^A-Za-z]|$)`, "i").test(a.normalize("NFD").replace(/[\u0300-\u036f]/g, "")));
+    if (adv && !out.some(o => o.name === h.name)) out.push({ name: h.name, role: h.role, source: "ad_account", url, linkedin: h.linkedin });
+  }
+  return out;
+}
+
+/** Keep names that sit near a brand mention: snippets list other companies' founders too. */
+export function nearBrand(text: string, name: string, brand: string, within = 90): boolean {
+  const t = text.toLowerCase();
+  const n = t.indexOf(name.toLowerCase());
+  if (n < 0 || !brand) return true;
+  const b = brand.toLowerCase();
+  for (let i = t.indexOf(b); i >= 0; i = t.indexOf(b, i + 1)) if (Math.abs(i - n) <= within + Math.max(0, i > n ? name.length : b.length)) return true;
+  return false;
+}
 
 export interface Founder {
   name: string;
@@ -49,7 +87,7 @@ export interface Founder {
 const key = (name: string) => name.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z ]/g, "").split(" ").filter(Boolean).filter((w, i, a) => i === 0 || i === a.length - 1).join(" ");
 
 /** Merge hints by name; more independent sources = more confidence. */
-export function mergeFounders(hints: FounderHint[]): Founder[] {
+export function mergeFounders(hints: FounderHint[], o: MergeOptions = {}): Founder[] {
   const by = new Map<string, Founder>();
   for (const h of hints) {
     const k = key(h.name);
@@ -57,7 +95,7 @@ export function mergeFounders(hints: FounderHint[]): Founder[] {
     const f = by.get(k) ?? { name: h.name, confidence: "low", score: 0, sources: [], evidenceUrls: [] };
     if (!f.sources.includes(h.source)) {
       f.sources.push(h.source);
-      f.score += WEIGHT[h.source];
+      f.score += weight(h.source, o);
     }
     const roleRank = (r?: string) => (!r ? 0 : /ceo|chief/i.test(r) && /founder/i.test(r) ? 3 : /founder/i.test(r) ? 2 : 1);
     if (roleRank(h.role) > roleRank(f.role)) f.role = h.role;
@@ -68,7 +106,7 @@ export function mergeFounders(hints: FounderHint[]): Founder[] {
     by.set(k, f);
   }
   return [...by.values()]
-    .map(f => ({ ...f, confidence: (f.score >= 3 ? "high" : f.score === 2 ? "medium" : "low") as Founder["confidence"] }))
+    .map(f => ({ ...f, confidence: confidenceOf(f.score) }))
     .sort((a, b) => b.score - a.score || Number(/founder/i.test(b.role ?? "")) - Number(/founder/i.test(a.role ?? "")));
 }
 
@@ -93,13 +131,15 @@ export async function collectFounders(ctx: Ctx): Promise<void> {
     for (const r of (snip?.results ?? []) as any[]) {
       const text = `${r.title}. ${r.description}`;
       if (!norm(text).includes(norm(brand))) continue;
-      for (const f of extractFounderNames(text, brand)) found.founderHints.push({ ...f, source: "google_snippet", url: r.url });
+      for (const f of extractFounderNames(text, brand)) if (nearBrand(text, f.name, brand)) found.founderHints.push({ ...f, source: "google_snippet", url: r.url });
     }
   }
+  if (found.advertisers?.length) found.founderHints.push(...adAccountHints(found.founderHints, found.advertisers, target.domain ? `https://adstransparency.google.com/?region=anywhere&domain=${target.domain}` : undefined));
+  const ambiguous = isAmbiguous(found.namesakes);
   // linkedin.com/in links on the company site: names come from the profile below.
   for (const url of found.people) found.founderHints.push({ name: url.split("/in/")[1]!.replace(/-[a-z0-9]{6,}$/i, "").replace(/-/g, " ").replace(/\b\w/g, c => c.toUpperCase()), source: "site_link", linkedin: url, url: target.url });
 
-  let founders = mergeFounders(found.founderHints).slice(0, 6);
+  let founders = mergeFounders(found.founderHints, { ambiguous }).slice(0, 6);
   if (sc) {
     // Find LinkedIn for strong names that don't have one yet.
     for (const f of founders.filter(f => !f.linkedin && f.score >= 2).slice(0, 2)) {
@@ -107,7 +147,8 @@ export async function collectFounders(ctx: Ctx): Promise<void> {
       const r = await sc.get<any>("/v1/google/search", { query: `"${f.name}" "${brand}" site:linkedin.com/in` }).catch(() => null);
       f.linkedin = ((r?.results ?? []) as any[]).map(x => String(x.url).split("?")[0]!).find(u => /linkedin\.com\/in\//.test(u));
     }
-    for (const f of founders.filter(f => f.linkedin).slice(0, 3)) {
+    // With a shared brand name, don't spend credits on people who only matched by name.
+    for (const f of founders.filter(f => f.linkedin && (!ambiguous || f.confidence !== "low")).slice(0, 3)) {
       if (!sc.can(3)) break;
       const p = await sc.get<any>("/v1/linkedin/profile", { url: f.linkedin }).catch(() => null);
       if (!p) continue;
@@ -123,7 +164,7 @@ export async function collectFounders(ctx: Ctx): Promise<void> {
         postsRecently: lastPost !== null && lastPost <= 30,
       });
     }
-    founders = dedupe(founders);
+    founders = dedupe(founders, { ambiguous });
     // X for the top two founders (Wikidata may already have the handle); verify the profile name.
     for (const f of founders.filter(f => f.confidence !== "low").slice(0, 2)) {
       if (!sc.can(3)) break;
@@ -168,7 +209,7 @@ export async function collectFounders(ctx: Ctx): Promise<void> {
   const fe = store.add({
     source: "founders",
     kind: "observation",
-    title: founders.length ? `Founders/leaders: ${founders.slice(0, 4).map(fmt).join("; ")}` : "No founder names found",
+    title: `${founders.length ? `Founders/leaders: ${founders.slice(0, 4).map(fmt).join("; ")}` : "No founder names found"}${ambiguous ? ` (brand name shared by ${found.namesakes} other Meta pages: name-search matches are weak unless backed by another source)` : ""}`,
     url: `https://www.google.com/search?q=${encodeURIComponent(`"${brand}" founder`)}`,
     data: founders.map(({ recentXPosts, ...f }) => ({ ...f, recentXPostCount: recentXPosts?.length })),
   });
@@ -179,7 +220,7 @@ export async function collectFounders(ctx: Ctx): Promise<void> {
 }
 
 /** A site_link profile renamed from LinkedIn can now duplicate a named hint: fold them together. */
-function dedupe(list: Founder[]): Founder[] {
+function dedupe(list: Founder[], o: MergeOptions = {}): Founder[] {
   const out: Founder[] = [];
   for (const f of list) {
     const same = out.find(o => key(o.name) === key(f.name) || (o.linkedin && o.linkedin === f.linkedin));
@@ -187,9 +228,9 @@ function dedupe(list: Founder[]): Founder[] {
       out.push(f);
       continue;
     }
-    for (const src of f.sources) if (!same.sources.includes(src)) (same.sources.push(src), (same.score += WEIGHT[src]));
+    for (const src of f.sources) if (!same.sources.includes(src)) (same.sources.push(src), (same.score += weight(src, o)));
     for (const [k, v] of Object.entries(f)) if ((same as any)[k] == null && v != null) (same as any)[k] = v;
-    same.confidence = same.score >= 3 ? "high" : same.score === 2 ? "medium" : "low";
+    same.confidence = confidenceOf(same.score);
   }
   return out.sort((a, b) => b.score - a.score);
 }

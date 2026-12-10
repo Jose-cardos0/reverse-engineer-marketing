@@ -68,6 +68,15 @@ export async function fetchText(
   return { url, finalUrl: res.url || url, status: res.status, contentType: res.headers.get("content-type") ?? "", body };
 }
 
+/** Download a binary asset to a Buffer, redirect-checked, with a hard size cap. */
+export async function fetchBinary(url: string, opts: { timeoutMs?: number; maxBytes?: number } = {}): Promise<{ status: number; contentType: string; bytes: Buffer }> {
+  const res = await safeFetch(url, { headers: { "user-agent": UA, accept: "*/*" }, signal: AbortSignal.timeout(opts.timeoutMs ?? 60_000) });
+  const max = opts.maxBytes ?? 50_000_000;
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length > max) throw new Error(`asset too large (${buf.length} > ${max} bytes)`);
+  return { status: res.status, contentType: res.headers.get("content-type") ?? "", bytes: buf };
+}
+
 export async function fetchJson<T = unknown>(
   url: string,
   opts: { timeoutMs?: number; headers?: Record<string, string> } = {},
@@ -116,13 +125,22 @@ export function median(xs: number[]): number | null {
   return v.length % 2 ? v[m]! : Math.round((v[m - 1]! + v[m]!) / 2);
 }
 
-/** Posts per week across a set of unix-second timestamps. */
-export function perWeek(unixSeconds: number[]): number | null {
+/**
+ * Posts per week across a set of unix-second timestamps. Returns null when the
+ * window is too short to express a weekly cadence: a batch of posts dropped in
+ * one day (the API returns only the latest ~12) must not read as "84/week".
+ * Uses n−1 intervals over the real span so a tight cluster can't be divided by a
+ * clamped-up denominator.
+ */
+export function perWeek(unixSeconds: number[], minSpanDays = 3): number | null {
   const t = unixSeconds.filter(n => Number.isFinite(n) && n > 0).sort((a, b) => a - b);
   if (t.length < 2) return null;
-  const spanDays = Math.max(1, (t[t.length - 1]! - t[0]!) / 86_400);
-  return Math.round((t.length / spanDays) * 7 * 10) / 10;
+  const spanDays = (t[t.length - 1]! - t[0]!) / 86_400;
+  if (spanDays < minSpanDays) return null;
+  return Math.round(((t.length - 1) / spanDays) * 7 * 10) / 10;
 }
+
+export const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 
 export function daysAgo(unixSeconds: number): number {
   return Math.round((Date.now() / 1000 - unixSeconds) / 86_400);

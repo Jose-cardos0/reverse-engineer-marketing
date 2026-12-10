@@ -293,7 +293,9 @@ export function visibleText(html: string): string {
 }
 
 const NOT_NAME = new Set(
-  "the our meet about team founder founders cofounder co-founder ceo cto coo cmo chief officer head of and inc llc ltd gmbh app apps ai labs studio studios company product products technologies technology software group partners capital ventures we us you my your his her their read more learn join contact today new free pro january february march april may june july august september october november december".split(" "),
+  // roles / org words / months, plus adjectives that precede "founder" in prose
+  // ("Black Female Founder", "Serial Entrepreneur") and so get mis-read as names.
+  "the our meet about team founder founders cofounder co-founder ceo cto coo cmo chief officer head of and inc llc ltd gmbh app apps ai labs studio studios company product products technologies technology software group partners capital ventures we us you my your his her their read more learn join contact today new free pro january february march april may june july august september october november december black white female male woman women man men serial solo sole young first latina latino asian hispanic indigenous veteran award awarded leading top best".split(" "),
 );
 
 /** "Zach Yadegari" yes; "Our Team", "Read More", "Cal AI" no. */

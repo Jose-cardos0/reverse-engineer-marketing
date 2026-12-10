@@ -1,6 +1,6 @@
 // Key-free sources: Wayback Machine positioning history, App Store, Hacker News.
 import type { Ctx } from "../context.js";
-import { clip, fetchJson, fetchText } from "../http.js";
+import { clip, fetchJson, fetchText, sleep } from "../http.js";
 import { sameSite } from "../target.js";
 import { pageFacts } from "./html.js";
 
@@ -24,18 +24,29 @@ export async function collectWayback(ctx: Ctx): Promise<void> {
     const hit = rows.find(ts => ts.slice(0, 6) >= ym);
     if (hit) pick.add(hit);
   }
-  const snaps = await Promise.allSettled(
-    [...pick].sort().map(async ts => {
-      const r = await fetchText(`https://web.archive.org/web/${ts}id_/https://${target.domain}/`, { timeoutMs: 20_000 });
-      const f = pageFacts(r.body, `https://${target.domain}/`);
-      return { date: `${ts.slice(0, 4)}-${ts.slice(4, 6)}-${ts.slice(6, 8)}`, title: clip(f.title, 140), h1: clip(f.h1[0], 160), description: clip(f.description, 220), ctas: f.ctas.slice(0, 4) };
-    }),
-  );
-  const history = snaps.flatMap(s => (s.status === "fulfilled" ? [s.value] : []));
+  // Fetch snapshots one at a time with a short wait: web.archive.org rate-limits (429)
+  // parallel hits, and a 429 body would otherwise be parsed as the homepage.
+  const history: { date: string; title: string; h1: string; description: string; ctas: string[] }[] = [];
+  let blocked = 0;
+  for (const ts of [...pick].sort()) {
+    const r = await fetchText(`https://web.archive.org/web/${ts}id_/https://${target.domain}/`, { timeoutMs: 20_000 }).catch(() => null);
+    if (!r || r.status !== 200) {
+      if (r && (r.status === 429 || r.status === 503)) blocked++;
+      await sleep(400);
+      continue;
+    }
+    const f = pageFacts(r.body, `https://${target.domain}/`);
+    history.push({ date: `${ts.slice(0, 4)}-${ts.slice(4, 6)}-${ts.slice(6, 8)}`, title: clip(f.title, 140), h1: clip(f.h1[0], 160), description: clip(f.description, 220), ctas: f.ctas.slice(0, 4) });
+    await sleep(400);
+  }
+  if (!history.length) {
+    store.unknown({ channel: "positioning_history", reason: blocked ? `Wayback Machine rate-limited every snapshot fetch (HTTP 429/503) — ${rows.length} snapshots exist but none could be read` : "Wayback snapshots exist but none could be fetched", manualCheck: `https://web.archive.org/web/*/${target.domain}` });
+    return;
+  }
   store.add({
     source: "wayback",
     kind: "observation",
-    title: `Homepage history: first archived ${history[0]?.date ?? rows[0]!.slice(0, 4)}, ${rows.length} monthly snapshots`,
+    title: `Homepage history: first archived ${history[0]?.date ?? rows[0]!.slice(0, 4)}, ${rows.length} monthly snapshots${blocked ? ` (${blocked} snapshot fetches rate-limited and skipped)` : ""}`,
     url: `https://web.archive.org/web/*/${target.domain}`,
     data: { firstSeen: rows[0], monthlySnapshots: rows.length, history },
   });

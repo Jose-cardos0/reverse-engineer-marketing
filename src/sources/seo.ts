@@ -1,6 +1,13 @@
 import type { Ctx } from "../context.js";
 import { fetchText } from "../http.js";
 
+/** HTTP status (or "challenge") when a response is a bot wall rather than a real answer. */
+export function blockedStatus(r: { status: number; body: string }): number | "challenge" | null {
+  if ([401, 403, 405, 406, 429, 503].includes(r.status)) return r.status;
+  if (/just a moment|cf-chl|cf_chl|challenge-platform|vercel security checkpoint|attention required|enable javascript and cookies|px-captcha|_Incapsula_/i.test(r.body.slice(0, 2000))) return "challenge";
+  return null;
+}
+
 const AI_BOTS = ["GPTBot", "OAI-SearchBot", "ChatGPT-User", "ClaudeBot", "Claude-SearchBot", "PerplexityBot", "Google-Extended", "CCBot", "Applebot-Extended", "Bytespider"];
 
 export interface RobotsFacts {
@@ -54,6 +61,12 @@ export interface SitemapAnalysis {
   patterns: Record<"comparison" | "alternatives" | "integrations" | "templates" | "tools" | "glossary" | "useCases" | "locations" | "howTo" | "listicles", number>;
   blogPostsLast30d: number;
   blogPostsLast90d: number;
+  /** URLs carrying a <lastmod>. */
+  withLastmod: number;
+  /** False when one timestamp dominates (a deploy/build stamp, not real publish dates): freshness counts can't be trusted. */
+  freshnessReliable: boolean;
+  /** The dominant stamp, when freshness is unreliable: { date, share of dated URLs }. */
+  uniformLastmod?: { date: string; share: number; count: number };
 }
 
 /** Groups URLs by first path segment and spots programmatic-SEO page families. */
@@ -63,7 +76,12 @@ export function analyzeSitemap(urls: { loc: string; lastmod?: string }[], now = 
   const patterns: SitemapAnalysis["patterns"] = { comparison: 0, alternatives: 0, integrations: 0, templates: 0, tools: 0, glossary: 0, useCases: 0, locations: 0, howTo: 0, listicles: 0 };
   let blog30 = 0;
   let blog90 = 0;
+  const stamps = new Map<string, number>();
   for (const { loc, lastmod } of urls) {
+    if (lastmod) {
+      const day = lastmod.slice(0, 10);
+      stamps.set(day, (stamps.get(day) ?? 0) + 1);
+    }
     let path: string;
     try {
       path = new URL(loc).pathname.toLowerCase();
@@ -99,11 +117,15 @@ export function analyzeSitemap(urls: { loc: string; lastmod?: string }[], now = 
       if (ageDays <= 90) blog90++;
     }
   }
+  const withLastmod = [...stamps.values()].reduce((a, b) => a + b, 0);
+  const top = [...stamps.entries()].sort((a, b) => b[1] - a[1])[0];
+  // One date on 60%+ of dated URLs (and at least 20) is a deploy stamp, not a publishing cadence.
+  const uniform = top && withLastmod >= 20 && top[1] / withLastmod > 0.6 ? { date: top[0], share: Math.round((top[1] / withLastmod) * 100) / 100, count: top[1] } : undefined;
   const out = [...sections.entries()]
-    .map(([path, s]) => ({ path, count: s.count, examples: s.examples, programmatic: isProgrammatic(s.count, s.slugs), freshLast90d: s.fresh }))
+    .map(([path, s]) => ({ path, count: s.count, examples: s.examples, programmatic: isProgrammatic(s.count, s.slugs), freshLast90d: uniform ? 0 : s.fresh }))
     .sort((a, b) => b.count - a.count)
     .slice(0, 15);
-  return { totalUrls: urls.length, sections: out, locales: [...locales].slice(0, 30), patterns, blogPostsLast30d: blog30, blogPostsLast90d: blog90 };
+  return { totalUrls: urls.length, sections: out, locales: [...locales].slice(0, 30), patterns, blogPostsLast30d: uniform ? 0 : blog30, blogPostsLast90d: uniform ? 0 : blog90, withLastmod, freshnessReliable: !uniform, uniformLastmod: uniform };
 }
 
 /** A big folder whose slugs share a template ("x-vs-y", "best-x-for-y") is programmatic SEO. */
@@ -124,6 +146,7 @@ export async function collectSeo(ctx: Ctx): Promise<void> {
   const origin = new URL(target.url).origin;
 
   const [robotsRes, llmsRes] = await Promise.allSettled([fetchText(`${origin}/robots.txt`, { timeoutMs: 10_000 }), fetchText(`${origin}/llms.txt`, { timeoutMs: 10_000 })]);
+  const robotsBlocked = robotsRes.status === "fulfilled" && blockedStatus(robotsRes.value);
   const robots = robotsRes.status === "fulfilled" && robotsRes.value.status === 200 && !/<html/i.test(robotsRes.value.body.slice(0, 500)) ? parseRobots(robotsRes.value.body) : null;
   const llms = llmsRes.status === "fulfilled" && llmsRes.value.status === 200 && !/<html/i.test(llmsRes.value.body.slice(0, 500)) ? llmsRes.value.body : null;
 
@@ -154,20 +177,24 @@ export async function collectSeo(ctx: Ctx): Promise<void> {
   }
 
   const analysis = analyzeSitemap(urls);
+  const blk = robotsBlocked === "challenge" ? "a JS/CAPTCHA challenge" : `HTTP ${robotsBlocked}`;
+  const cadence = !urls.length ? "" : analysis.freshnessReliable ? `, ${analysis.blogPostsLast90d} content updates in 90d` : `, content cadence unknown (${analysis.uniformLastmod!.count} URLs stamped ${analysis.uniformLastmod!.date} — looks like a deploy date, not publish dates)`;
+  if (!urls.length && robotsBlocked)
+    store.unknown({ channel: "seo", reason: `Sitemap and robots.txt look blocked (${blk}) by a bot wall — not necessarily absent`, manualCheck: `${origin}/sitemap.xml` });
   store.add({
     source: "seo",
     kind: "derivation",
-    title: urls.length ? `Sitemap: ${analysis.totalUrls.toLocaleString("en-US")} URLs, ${analysis.sections.filter(s => s.programmatic).length} programmatic page families, ${analysis.blogPostsLast90d} content updates in 90d` : "No readable sitemap found",
-    url: [...seen][0],
-    data: { ...analysis, sitemapsRead: [...seen].slice(0, 10) },
+    title: urls.length ? `Sitemap: ${analysis.totalUrls.toLocaleString("en-US")} URLs, ${analysis.sections.filter(s => s.programmatic).length} programmatic page families${cadence}` : robotsBlocked ? `Sitemap not readable (site returned ${blk} — likely a bot wall, not missing)` : "No readable sitemap found",
+    url: [...seen][0] ?? `${origin}/sitemap.xml`,
+    data: { ...analysis, sitemapsRead: [...seen].slice(0, 10), blocked: robotsBlocked || undefined },
   });
 
   store.add({
     source: "seo",
     kind: "observation",
-    title: `AI-search stance: ${llms ? "has llms.txt" : "no llms.txt"}; ${robots ? Object.entries(robots.aiBots).filter(([, v]) => v === "blocked").map(([k]) => k).join(", ") || "no AI bots blocked" : "robots.txt missing"}`,
+    title: `AI-search stance: ${llms ? "has llms.txt" : "no llms.txt"}; ${robots ? Object.entries(robots.aiBots).filter(([, v]) => v === "blocked").map(([k]) => k).join(", ") || "no AI bots blocked" : robotsBlocked ? `robots.txt not readable (${blk})` : "robots.txt missing"}`,
     url: `${origin}/robots.txt`,
-    data: { robots, llmsTxt: llms ? llms.slice(0, 1500) : null },
+    data: { robots, robotsBlocked: robotsBlocked || undefined, llmsTxt: llms ? llms.slice(0, 1500) : null },
   });
 
   if (ctx.sc && target.domain && ctx.sc.can()) {

@@ -87,6 +87,8 @@ export function renderMarkdown(bundle: EvidenceBundle, opts: { narrative?: strin
     section("Community & launches", ["reddit", "hackernews", "producthunt"]),
     section("Apps", ["appstore"]),
     section("Positioning over time", ["wayback"]),
+    section("What the ads show (AI-read from frames)", ["vision"]),
+    section("Ad-copy claim flags (heuristic)", ["compliance"]),
     unknownsSection(bundle),
     "",
   ]

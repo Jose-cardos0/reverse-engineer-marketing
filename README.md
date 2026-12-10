@@ -53,13 +53,25 @@ It also accepts App Store and Google Play links: `rem https://apps.apple.com/us/
 
 ```
 rem <url> [--no-ai] [--json] [--only paid,social,seo] [--handle tiktok=name] [--out dir]
+          [--engine claude-code|codex|anthropic-api] [--lang pt-br] [--media] [--vision] [--html]
 rem web              # local web app (Claude Code / Codex subscription)
 rem demo             # recorded Cal AI teardown in the web app, no keys
 rem diff <domain>    # what changed since the last run: new/killed ads, growth, repositioning
+rem compare a b c    # side-by-side marketing scorecard of saved runs
+rem watch <domain>…  # re-run + diff each domain (one-shot, for cron / Task Scheduler)
+rem dossier <run>    # write a shareable dossier.html from a saved run
 rem setup            # connect REM to Claude Code / Codex (shows the plan, asks before changing anything)
 rem doctor           # which sources your keys unlock
 rem mcp              # run the MCP server
 ```
+
+Useful flags on `rem <url>`:
+
+- `--media` — download the top ad creatives (videos + thumbnails) before Meta's fbcdn links expire, into `<out>/media/`. With `ffmpeg` on PATH it also lays each video out as a **contact sheet of frames**.
+- `--vision` — let the AI *watch* the ads: it reads each creative's frame sheet and describes the hook, format, on-screen text and offer (labelled as read-from-frames, not from audio). Implies `--media`; uses Claude Code or `ANTHROPIC_API_KEY`.
+- `--html` — also write a self-contained **`dossier.html`**: scorecard, proven creatives, the frame-read creative analysis, founders, claim flags and unknowns in one shareable file.
+- `--engine <id>` — pick the report writer (`claude-code`, `codex`, `anthropic-api`, `none`). Defaults to whichever subscription CLI is installed, then the API.
+- `--lang <code>` — write the report in `pt-br`, `es`, `fr`, `de` or `it` (section headings stay English).
 
 ## Web app: use your Claude Code or Codex plan
 
@@ -110,6 +122,8 @@ rem diff calai.app
 ```
 
 You get the deltas: Meta ads in the library and live now, ads launched, Apple Search Ads volume, follower growth per platform, sitemap growth, channels that switched on or off, homepage repositioning, and which ads and posts are new or no longer running.
+
+To compare several competitors at once, `rem compare acme.com rival.com other.com` prints a side-by-side scorecard (who leads on each channel) from the saved runs. To run on a schedule, `rem watch acme.com rival.com` re-runs each and prints the diff — wire it to cron or Windows Task Scheduler.
 
 ## Use it from your agent (MCP)
 
