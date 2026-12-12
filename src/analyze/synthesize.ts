@@ -1,7 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { loadHarness, systemPrompt } from "../harness.js";
 import type { EvidenceBundle } from "../index.js";
-import { aiTextNotice, fence, scanAiText } from "../untrusted.js";
 
 export const DEFAULT_MODEL = "claude-opus-5";
 
@@ -15,7 +14,7 @@ export interface SynthesisResult {
  * Writes the strategy report from the evidence bundle with the harness as the
  * system prompt. The harness is stable across runs, so it is cached.
  */
-export async function synthesize(bundle: EvidenceBundle, opts: { model?: string; onText?: (delta: string) => void } = {}): Promise<SynthesisResult> {
+export async function synthesize(bundle: EvidenceBundle, opts: { model?: string; onText?: (delta: string) => void; lang?: string } = {}): Promise<SynthesisResult> {
   const harness = loadHarness();
   const client = new Anthropic();
   const model = opts.model ?? process.env.REM_MODEL ?? DEFAULT_MODEL;
@@ -29,7 +28,7 @@ export async function synthesize(bundle: EvidenceBundle, opts: { model?: string;
     betas: ["server-side-fallback-2026-07-01"],
     fallbacks: "default",
     system: [{ type: "text", text: systemPrompt(harness), cache_control: { type: "ephemeral" } }],
-    messages: [{ role: "user", content: userPrompt(bundle) }],
+    messages: [{ role: "user", content: userPrompt(bundle, opts.lang) }],
   });
   if (opts.onText) stream.on("text", opts.onText);
   const msg = await stream.finalMessage();
@@ -46,7 +45,18 @@ export async function synthesize(bundle: EvidenceBundle, opts: { model?: string;
   };
 }
 
-export function userPrompt(bundle: EvidenceBundle): string {
+/** Human languages we offer; the keys match --lang / REM_LANG values. */
+export const LANGUAGES: Record<string, string> = { "pt-br": "Brazilian Portuguese", es: "Spanish", fr: "French", de: "German", it: "Italian" };
+
+/** The directive that makes the body a given language while the headings stay English (so the validator passes). */
+export function languageDirective(lang?: string): string | null {
+  if (!lang) return null;
+  const name = LANGUAGES[lang.toLowerCase()];
+  if (!name || lang.toLowerCase() === "en") return null;
+  return `Write the report's prose, bullets and tables in ${name}. Keep EVERY Markdown section heading exactly in English, verbatim from the template (## TL;DR, ## Channel scorecard, ## The engine, ## Paid, ## Organic social, ## SEO, ## Founders, ## Reddit, ## Funnel, ## Steal this playbook, ## Unknowns) — translate only the text under them. Evidence ids like [E12] stay as-is.`;
+}
+
+export function userPrompt(bundle: EvidenceBundle, lang?: string): string {
   const compact = {
     target: bundle.target,
     brand: bundle.brand,
@@ -56,14 +66,14 @@ export function userPrompt(bundle: EvidenceBundle): string {
     unknowns: bundle.unknowns,
     sourcesFailed: bundle.sources.filter(s => s.status !== "ok"),
   };
-  // The brand name comes from the page, so it stays inside the fence with the rest of the evidence.
+  const dir = languageDirective(lang);
   return [
-    `Reverse engineer the marketing of ${bundle.target.domain ?? bundle.target.input}.`,
+    `Reverse engineer the marketing of ${bundle.brand} (${bundle.target.domain ?? bundle.target.input}).`,
     `Today is ${bundle.generatedAt.slice(0, 10)}.`,
     "Here is the evidence bundle. Write the report in the required format, citing evidence ids for every fact.",
-    aiTextNotice(scanAiText(bundle)),
-    fence(["```json", JSON.stringify(compact, null, 1), "```"].join("\n")),
-  ]
-    .filter(Boolean)
-    .join("\n");
+    ...(dir ? [dir] : []),
+    "```json",
+    JSON.stringify(compact, null, 1),
+    "```",
+  ].join("\n");
 }

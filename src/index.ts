@@ -1,8 +1,9 @@
-import { geoQuestions, modelQuestions, runGeoCheck } from "./analyze/geo-check.js";
+import { scanCopy } from "./analyze/compliance.js";
 import { scorecard, type ChannelScore } from "./analyze/scorecard.js";
 import { runSource, skip, type Ctx } from "./context.js";
 import { EvidenceStore, type ContentItem, type Evidence, type SourceRun, type Unknown } from "./evidence.js";
 import { loadHarness } from "./harness.js";
+import { resolveAdvertisers, resolveMetaPage } from "./sources/accounts.js";
 import { collectAppleAds } from "./sources/apple-ads.js";
 import { collectAppStore, collectHackerNews, collectWayback } from "./sources/free.js";
 import { collectPaid } from "./sources/paid.js";
@@ -39,8 +40,6 @@ export interface RunOptions {
   log?: (msg: string) => void;
   /** Structured progress for UIs: website first, then the areas in parallel. */
   onStage?: (stage: "website" | Area, state: "start" | "done" | "error", detail?: string) => void;
-  /** Optional GEO answer check: ask an assistant the category questions a buyer would ask and record whether it names the brand. */
-  geoCheck?: { engine: string; ask: (question: string) => Promise<string> };
 }
 
 export interface EvidenceBundle {
@@ -54,21 +53,23 @@ export interface EvidenceBundle {
   evidence: Evidence[];
   unknowns: Unknown[];
   sources: SourceRun[];
-  credits: { scrapecreators: number | null };
+  credits: { scrapecreators: number | null; remaining?: number | null };
   /** Posts, videos, ads and threads to review (not sent to the LLM). */
   content: ContentItem[];
   /** Brand logo (best first, UI falls through on load errors) and ranked founders. */
   identity: { logo?: string; logos: LogoCandidate[]; founders: Founder[] };
 }
 
-export const VERSION = "0.2.0";
+export const VERSION = "0.1.0";
 
 export async function reverseEngineer(input: string, opts: RunOptions = {}): Promise<EvidenceBundle> {
   const target = parseTarget(input);
   const store = new EvidenceStore();
   const sc = scrapeCreatorsFromEnv(opts.maxCredits ?? Number(process.env.REM_MAX_CREDITS ?? 50));
   const log = opts.log ?? (() => {});
-  const ctx: Ctx = { target, store, sc, log, content: [], found: { socials: { ...opts.handles }, people: [], appStoreIds: [], playIds: [], logos: [], founderHints: [] } };
+  const overrides = Object.fromEntries(Object.entries(opts.handles ?? {}).filter(([, v]) => v)) as Ctx["found"]["socials"];
+  const handleSources = Object.fromEntries(Object.keys(overrides).map(k => [k, "override"])) as Ctx["found"]["handleSources"];
+  const ctx: Ctx = { target, store, sc, log, content: [], found: { socials: overrides, handleSources, people: [], appStoreIds: [], playIds: [], logos: [], founderHints: [] } };
   const want = (a: Area) => !opts.only?.length || opts.only.includes(a);
   const stage = opts.onStage ?? (() => {});
   const timed = async (name: "website" | Area, labels: string[], fn: () => Promise<void>) => {
@@ -89,6 +90,15 @@ export async function reverseEngineer(input: string, opts: RunOptions = {}): Pro
     await timed("website", ["website"], () => runSource(ctx, "website", collectWebsite));
   } else skip(ctx, "website", "no website found for this app");
 
+  // Identity before the parallel areas: which Meta page is really theirs (its Instagram
+  // beats any search hit) and who pays for their Google ads. Both calls are reused by paid.
+  if (sc && target.url && (want("paid") || want("social") || want("founders"))) {
+    log("→ identity (Meta page, advertisers)");
+    await runSource(ctx, "identity", async c => {
+      await Promise.all([resolveMetaPage(c), want("paid") || want("founders") ? resolveAdvertisers(c) : null]);
+    });
+  }
+
   const jobs: [Area, string, () => Promise<void>][] = [
     ["seo", "seo", () => runSource(ctx, "seo", collectSeo)],
     ["history", "wayback", () => runSource(ctx, "wayback", collectWayback)],
@@ -108,24 +118,17 @@ export async function reverseEngineer(input: string, opts: RunOptions = {}): Pro
     }),
   );
 
-  if (opts.geoCheck && target.url) {
-    const { engine, ask } = opts.geoCheck;
-    log(`→ GEO answer check with ${engine}`);
-    await runSource(ctx, "geo_check", async () => {
-      const subject = { evidence: store.items, brand: ctx.found.brandName ?? target.brand ?? target.domain ?? input, target };
-      // Questions from the engine (category / job to be done) when it can write them, else from the keyword map.
-      const fromModel = await modelQuestions(subject, ask).catch(() => []);
-      const questionSource = fromModel.length >= 3 ? "model" : "keyword map";
-      const geo = await runGeoCheck(subject, ask, fromModel.length >= 3 ? fromModel : geoQuestions(subject));
-      if (geo.asked && geo.questions.every(q => q.error)) throw new Error(`every question failed: ${geo.questions[0]!.error}`);
-      store.add({
-        source: "seo",
-        kind: "observation",
-        title: `GEO answer check: ${engine} named the brand in ${geo.cited}/${geo.asked} category answers`,
-        data: { engine, questionSource, note: "One model, no web search, one sample per question: a proxy for AI-assistant visibility, not a measurement.", ...geo },
-      });
+  // After the ad copy is in: flag health/weight-loss claims that draw FTC/FDA scrutiny (heuristic, not legal advice).
+  const adCopy = ctx.content.filter(c => c.kind === "ad").flatMap(c => [c.title, c.text].filter(Boolean) as string[]);
+  const claims = scanCopy(adCopy);
+  if (claims.length)
+    store.add({
+      source: "compliance",
+      kind: "derivation",
+      title: `Ad-copy claim flags (heuristic, not legal advice): ${claims.slice(0, 4).map(c => `${c.category} (${c.count})`).join(", ")}`,
+      url: store.bySource("meta_ads")[0]?.url,
+      data: { note: "Phrases in the brand's own ad copy that commonly draw FTC/FDA scrutiny for health/supplement advertising. Each is a prompt for a human to check, not a ruling.", flags: claims },
     });
-  }
 
   const harness = loadHarness();
   const logos = rankLogos(ctx.found.logos, target.domain);
@@ -140,7 +143,7 @@ export async function reverseEngineer(input: string, opts: RunOptions = {}): Pro
     evidence: store.items,
     unknowns: store.unknowns,
     sources: store.runs,
-    credits: { scrapecreators: sc ? sc.spent : null },
+    credits: { scrapecreators: sc ? sc.spent : null, remaining: sc ? sc.creditsRemaining : null },
     content: ctx.content,
     identity: {
       logo: logos[0]?.url,

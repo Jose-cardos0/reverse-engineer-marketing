@@ -27,13 +27,6 @@ const METRICS: [string, string, string | null, string][] = [
   ["LinkedIn followers", "linkedin", null, "followers"],
   ["Indexed URLs (sitemap)", "seo", "Sitemap", "totalUrls"],
   ["Content updates (90d)", "seo", "Sitemap", "blogPostsLast90d"],
-  ["Programmatic page families", "seo", "SEO page templates", "programmaticFamilies"],
-  ["Sampled pages updated in 90d (page dates)", "seo", "SEO page templates", "pagesUpdatedLast90d"],
-  ["Head terms ranked top 10", "seo", "SEO rankings", "top10"],
-  ["Head terms ranked top 3", "seo", "SEO rankings", "top3"],
-  ["Subdomain URLs (sitemaps)", "seo", "SEO subdomains", "totalUrls"],
-  ["Tranco rank (lower is bigger)", "seo", "SEO authority", "rank"],
-  ["AI answers naming the brand", "seo", "GEO answer check", "cited"],
   ["App Store ratings", "appstore", "App Store", "ratingCount"],
 ];
 

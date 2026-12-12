@@ -9,6 +9,8 @@ const BASE = "https://api.scrapecreators.com";
  */
 export class ScrapeCreators {
   spent = 0;
+  /** Credits the API said were left, from the most recent live (uncached) response; null until one is seen. */
+  creditsRemaining: number | null = null;
   constructor(
     private readonly apiKey: string,
     readonly budget: number,
@@ -31,6 +33,8 @@ export class ScrapeCreators {
         const msg = json?.message || json?.error || `HTTP ${res.status}`;
         throw new Error(`scrapecreators ${path}: ${msg}`);
       }
+      const left = Number(json?.credits_remaining);
+      if (Number.isFinite(left)) this.creditsRemaining = left;
       return json as T;
     });
   }

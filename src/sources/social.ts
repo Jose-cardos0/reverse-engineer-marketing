@@ -1,4 +1,5 @@
-import { addContent, type Ctx } from "../context.js";
+import { addContent, dropHandle, setHandle, type Ctx } from "../context.js";
+import { checkAccount, ownerOf } from "./accounts.js";
 import { clip, median, perWeek } from "../http.js";
 import { extractSocials } from "./html.js";
 
@@ -20,6 +21,7 @@ export async function collectSocial(ctx: Ctx): Promise<void> {
     return;
   }
   await discoverMissing(ctx).catch(() => {});
+  const rejected = await verifyDiscovered(ctx).catch(() => [] as string[]);
   for (const k of ["x", "instagram", "linkedin", "youtube"] as const) {
     const ch = { x: "organic_x", instagram: "organic_instagram", linkedin: "organic_linkedin", youtube: "organic_youtube" }[k];
     if (s[k] && !manual[ch]) manual[ch] = { x: `https://x.com/${s.x}`, instagram: `https://www.instagram.com/${s.instagram}/`, linkedin: `https://www.linkedin.com/company/${s.linkedin}`, youtube: `https://www.youtube.com/${s.youtube}` }[k];
@@ -29,12 +31,13 @@ export async function collectSocial(ctx: Ctx): Promise<void> {
   if (!s.tiktok && ctx.sc.can(6)) {
     const m = await findTikTok(ctx).catch(() => null);
     if (m) {
-      s.tiktok = m.handle;
+      setHandle(ctx.found, "tiktok", m.handle, "tiktok_search");
       tiktokMatch = m.reason;
       manual.organic_tiktok = `https://www.tiktok.com/@${m.handle}`;
     }
   }
-  for (const [channel, url] of Object.entries(manual)) if (!url) store.unknown({ channel, reason: "No account linked from the website (they may still have one)" });
+  // A channel we found-but-rejected already has a specific Unknown; don't also call it "not linked".
+  for (const [channel, url] of Object.entries(manual)) if (!url && !rejected.includes(channel)) store.unknown({ channel, reason: "No account linked from the website (they may still have one)" });
   await Promise.allSettled([
     s.tiktok && tiktok(ctx, s.tiktok, tiktokMatch),
     s.instagram && instagram(ctx, s.instagram),
@@ -56,12 +59,49 @@ async function discoverMissing(ctx: Ctx): Promise<void> {
   const res = await ctx.sc.get<any>("/v1/google/search", { query: `"${brand}" (${missing.map(k => sites[k]).join(" OR ")})` });
   const found = extractSocials(((res?.results ?? []) as any[]).map(r => String(r.url)));
   const added: Record<string, string> = {};
+  // A handle carrying the brand is a candidate, not a confirmation: it's verified below before use.
   for (const k of missing) {
     const h = found[k];
-    if (h && keys.some(key => n(h).includes(key))) added[k] = s[k] = h;
+    if (h && keys.some(key => n(h).includes(key)) && setHandle(ctx.found, k, h, "search")) added[k] = h;
   }
   if (Object.keys(added).length)
-    ctx.store.add({ source: "website", kind: "observation", title: `Accounts found by search (not linked from site): ${Object.entries(added).map(([k, v]) => `${k} ${v}`).join(", ")}`, url: `https://www.google.com/search?q=${encodeURIComponent(brand)}`, data: added });
+    ctx.store.add({ source: "website", kind: "observation", title: `Accounts found by search (unverified — checked against the site before use): ${Object.entries(added).map(([k, v]) => `${k} ${v}`).join(", ")}`, url: `https://www.google.com/search?q=${encodeURIComponent(brand)}`, data: added });
+}
+
+/**
+ * Drop search-found accounts that don't point back at the target. The Meta page
+ * (resolved earlier) already gave us the real Instagram, so a leftover search IG
+ * is suspect. A TikTok matched to a rejected handle is rejected with it.
+ */
+async function verifyDiscovered(ctx: Ctx): Promise<string[]> {
+  const { found, store, sc } = ctx;
+  const rejected: string[] = [];
+  if (!sc) return rejected;
+  const owner = ownerOf(ctx);
+  const platforms = { x: "x", instagram: "instagram", linkedin: "linkedin", youtube: "youtube" } as const;
+  const fetchProfile = (k: keyof typeof platforms, h: string) =>
+    ({
+      x: () => sc.get<any>("/v1/twitter/profile", { handle: h }),
+      instagram: () => sc.get<any>("/v2/instagram/user/posts", { handle: h }),
+      linkedin: () => sc.get<any>("/v1/linkedin/company", { url: `https://www.linkedin.com/company/${h}` }),
+      youtube: () => sc.get<any>("/v1/youtube/channel", h.startsWith("@") ? { handle: h.slice(1) } : h.startsWith("channel/") ? { channelId: h.slice(8) } : { handle: h }),
+    })[k]().catch(() => null);
+  for (const k of ["x", "instagram", "linkedin", "youtube"] as const) {
+    if (found.handleSources[k] !== "search" || !found.socials[k] || !sc.can(1)) continue;
+    const res = await fetchProfile(k, found.socials[k]!);
+    const verdict = checkAccount(platforms[k], k === "instagram" ? (res?.user ? res : { user: res?.data?.user ?? res?.user }) : res, owner);
+    const channel = { x: "organic_x", instagram: "organic_instagram", linkedin: "organic_linkedin", youtube: "organic_youtube" }[k];
+    const manual = { x: `https://x.com/${found.socials[k]}`, instagram: `https://www.instagram.com/${found.socials[k]}/`, linkedin: `https://www.linkedin.com/company/${found.socials[k]}`, youtube: `https://www.youtube.com/${found.socials[k]}` }[k];
+    if (!verdict.ok) {
+      store.unknown({ channel, reason: `Found @${found.socials[k]} by name search but couldn't confirm it's ${ctx.target.domain ?? "theirs"}: ${verdict.why}. Pass --handle ${k}=<handle> if you know it`, manualCheck: manual });
+      dropHandle(found, k);
+      rejected.push(channel);
+    } else {
+      found.handleSources[k] = "search";
+      (found as any)[`verified_${k}`] = verdict.why;
+    }
+  }
+  return rejected;
 }
 
 async function findTikTok(ctx: Ctx): Promise<{ handle: string; reason: string } | null> {

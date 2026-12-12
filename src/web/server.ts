@@ -3,13 +3,11 @@
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { readConfig, writeConfig } from "../config.js";
-import { askEngine, detectEngines, ENGINE_IDS, writeReport, type EngineId } from "../engines.js";
+import { detectEngines, writeReport, type EngineId } from "../engines.js";
 import { AREAS, reverseEngineer, VERSION, type Area, type EvidenceBundle } from "../index.js";
-import { diffRuns } from "../report/diff.js";
-import { CSP as HTML_CSP, htmlFileName, renderHtml } from "../report/html.js";
 import { renderMarkdown } from "../report/markdown.js";
 import { validateReport } from "../report/validate.js";
-import { listRuns, loadReport, loadRun, runsForDomain, saveReport, saveRun } from "../runs.js";
+import { listRuns, loadReport, loadRun, saveReport, saveRun } from "../runs.js";
 import { PAGE } from "./page.js";
 
 type Event = { type: string; [k: string]: unknown };
@@ -53,7 +51,7 @@ function bundleView(b: EvidenceBundle) {
   };
 }
 
-async function startJob(body: { url: string; engine: EngineId; model?: string; only?: Area[]; handles?: Record<string, string>; geoCheck?: boolean }): Promise<Job> {
+async function startJob(body: { url: string; engine: EngineId; model?: string; only?: Area[]; handles?: Record<string, string> }): Promise<Job> {
   const job: Job = { id: randomUUID().slice(0, 8), events: [], listeners: new Set(), done: false, abort: new AbortController() };
   jobs.set(job.id, job);
   void (async () => {
@@ -64,7 +62,6 @@ async function startJob(body: { url: string; engine: EngineId; model?: string; o
         handles: body.handles,
         log: msg => emit(job, { type: "log", msg }),
         onStage: (stage, state, detail) => emit(job, { type: "stage", stage, state, detail }),
-        geoCheck: body.geoCheck === true && body.engine !== "none" ? { engine: body.engine, ask: q => askEngine(body.engine, q, { model: body.model || undefined, signal: job.abort.signal }) } : undefined,
       });
       const { id } = await saveRun(bundle);
       job.runId = id;
@@ -148,14 +145,11 @@ export function startWeb(port: number): Promise<string> {
         if (typeof body.scrapecreatorsKey === "string") writeConfig({ scrapecreatorsKey: body.scrapecreatorsKey.trim() });
         return json(res, 200, { ok: true });
       }
-      if (req.method === "GET" && path === "/api/runs") {
-        const domain = url.searchParams.get("domain");
-        return json(res, 200, domain ? await runsForDomain(domain) : await listRuns());
-      }
+      if (req.method === "GET" && path === "/api/runs") return json(res, 200, await listRuns());
       if (req.method === "POST" && path === "/api/runs") {
         const body = await readBody(req);
         if (typeof body.url !== "string" || !body.url.trim()) return json(res, 400, { error: "url is required" });
-        if (!(ENGINE_IDS as readonly string[]).includes(body.engine)) return json(res, 400, { error: "bad engine" });
+        if (!["claude-code", "codex", "anthropic-api", "none"].includes(body.engine)) return json(res, 400, { error: "bad engine" });
         const job = await startJob(body);
         return json(res, 200, { jobId: job.id });
       }
@@ -174,29 +168,6 @@ export function startWeb(port: number): Promise<string> {
       if (req.method === "POST" && cancel) {
         jobs.get(cancel[1]!)?.abort.abort();
         return json(res, 200, { ok: true });
-      }
-      const html = path.match(/^\/api\/runs\/([A-Za-z0-9._-]+)\/html$/);
-      if (req.method === "GET" && html) {
-        const bundle = await loadRun(html[1]!).catch(() => null);
-        if (!bundle) return json(res, 404, { error: "unknown run" });
-        const report = await loadReport(html[1]!);
-        res.writeHead(200, {
-          "content-type": "text/html; charset=utf-8",
-          "content-disposition": `attachment; filename="${htmlFileName(bundle)}"`,
-          "cache-control": "no-store",
-          "x-content-type-options": "nosniff",
-          "content-security-policy": HTML_CSP,
-        });
-        return res.end(renderHtml(bundle, { markdown: report?.markdown }));
-      }
-      if (req.method === "GET" && path === "/api/compare") {
-        const a = url.searchParams.get("a") ?? "";
-        const b = url.searchParams.get("b") ?? "";
-        const [ba, bb] = await Promise.all([loadRun(a).catch(() => null), loadRun(b).catch(() => null)]);
-        if (!ba || !bb) return json(res, 404, { error: "unknown run" });
-        if ((ba.target.domain ?? ba.brand) !== (bb.target.domain ?? bb.brand)) return json(res, 400, { error: "runs are for different companies" });
-        const [older, newer] = ba.generatedAt <= bb.generatedAt ? [a, b] : [b, a];
-        return json(res, 200, { older, newer, diff: diffRuns(ba, bb) });
       }
       const run = path.match(/^\/api\/runs\/([A-Za-z0-9._-]+)$/);
       if (req.method === "GET" && run) {

@@ -1,7 +1,7 @@
 // Brand identity: logo candidates and founder hints from free sources
 // (Wikidata here; website JSON-LD/text in website.ts). Founders are merged
 // and enriched in people.ts.
-import type { Ctx, FounderHint } from "../context.js";
+import { setHandle, type Ctx, type FounderHint } from "../context.js";
 import { fetchJson } from "../http.js";
 import { sameSite } from "../target.js";
 import type { LogoCandidate } from "./html.js";
@@ -62,7 +62,7 @@ export async function collectWikidata(ctx: Ctx): Promise<void> {
   const logo = vals(match.e.claims, "P154")[0] ?? vals(org.e!.claims, "P154")[0];
   if (logo) found.logos.push({ url: commons(logo, 256), source: "wikidata" });
   const xHandle = vals(match.e.claims, "P2002")[0];
-  if (xHandle && !found.socials.x) found.socials.x = xHandle;
+  if (xHandle) setHandle(found, "x", xHandle, "wikidata");
 
   const inception = String(vals(org.e!.claims, "P571")[0]?.time ?? vals(match.e.claims, "P571")[0]?.time ?? "").slice(1, 5);
   store.add({

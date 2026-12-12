@@ -7,10 +7,9 @@ Format: **cue** → lesson. (Evidence that taught us.) Add lessons when an eval 
 - **Same hook in organic top posts and in ads** → "organic-first testing" loop: they post organically, then put spend behind winners. Call it out; it's the most copyable play.
 - **Meta Pixel installed but zero ads in the library** → past or paused spend, or ads run from another page/brand. Say so; don't claim active spend.
 - **Google ads attributed to a different advertiser name** → resellers, affiliates or an agency entity bid on the brand. Flag it.
+- **Google ad with a long first→last-shown span (60+ days)** → a proven search/display winner, same as a long-running Meta ad. Lead with the longest-running creatives (`data.longestRunning`), not just the newest.
 - **Programmatic page family (hundreds of /x-vs-y, /templates/, /integrations/ pages)** → SEO is a core engine even if the blog is quiet. Describe the template.
 - **Big sitemap, few fresh URLs** → legacy SEO asset still compounding; new content isn't the engine.
-- **Every sitemap URL "updated" in the last 30–90 days (or on one day)** → almost always a build-time lastmod reset, not a publishing spree. Check `SEO page templates` freshness (pages' own dates); report the page-date number. (Cal AI: 103/103 blog posts "fresh" in the sitemap.)
-- **Thousands of programmatic pages but no top-10 ranking for the head terms checked** → the template exists but isn't winning; say so and don't rate SEO as the engine. Ranking evidence beats URL count.
 - **Founder with 10k+ followers posting weekly** → founder-led distribution; quote what they post about and connect it to launches.
 - **Demo page + visitor-identification tag (RB2B, Warmly, Koala, Clearbit)** → outbound/ABM motion; the website feeds a sales team.
 - **AppsFlyer/Adjust/Branch + App Store app with thousands of ratings** → app install campaigns (Meta/TikTok/Apple Search Ads) are likely even if the ad library shows little.
@@ -23,3 +22,4 @@ Format: **cue** → lesson. (Evidence that taught us.) Add lessons when an eval 
 - **Reddit threads ranking on Google for the brand** → Reddit is part of their SEO surface (and AI-search citations); note whether those threads are positive or negative.
 - **Thousands of Apple Search Ads across every EU market with one subtitle** → App Store search is a scaled, settled channel; the App Store listing (not the website) is the landing page. Pair it with Meta ads → App Store links to describe the full install machine.
 - **Same-name apps advertising on the App Store** → copycats drafting off the brand's demand; a sign the brand is big enough to be worth copying. Never claim they bid on the brand keyword (not public).
+- **Ad-copy claim flags present (compliance evidence)** → the brand leans on claims (disease/detox/guaranteed-loss/miracle) that draw FTC/FDA scrutiny. Report it as a copyable risk and a positioning read (aggressive DR angle), quoting the flagged phrase. It is a heuristic signal, not legal advice — never state they are breaking the law.

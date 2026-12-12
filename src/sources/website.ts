@@ -1,7 +1,8 @@
-import type { Ctx } from "../context.js";
+import { setHandle, type Ctx, type SocialKey } from "../context.js";
 import { clip, fetchText } from "../http.js";
 import { brandFromDomain } from "../target.js";
 import { extractAppIds, extractFounderNames, extractPeople, extractSocials, extractUtms, pageFacts, pickKeyPages, pricingSignals, visibleText } from "./html.js";
+import { blockedStatus } from "./seo.js";
 import { detectTags, mergeTags, type DetectedTag } from "./tracking.js";
 
 const PROOF = [
@@ -18,6 +19,14 @@ export async function collectWebsite(ctx: Ctx): Promise<void> {
   if (!target.url) throw new Error("no website URL for this target");
 
   const home = await fetchText(target.url);
+  const block = blockedStatus(home);
+  if (block) {
+    // A bot wall (Cloudflare/Vercel/429) blanks the whole site: no socials, pixels or app links
+    // get discovered, so later sources find nothing. Say so and tell the user how to recover.
+    const how = block === "challenge" ? "a JS/CAPTCHA challenge (Cloudflare/Vercel-style)" : `HTTP ${block}`;
+    store.unknown({ channel: "website", reason: `Homepage blocked bots (${how}) — social, pixel and app-store discovery will be empty. Pass accounts by hand, e.g. --handle instagram=<handle> --handle linkedin=<company-slug>`, manualCheck: target.url });
+    throw new Error(`homepage blocked (${how})`);
+  }
   if (home.status >= 400) throw new Error(`homepage returned HTTP ${home.status}`);
   const finalUrl = home.finalUrl;
   // Follow the redirect: ads, SEO and history should look at the domain they actually use.
@@ -43,7 +52,7 @@ export async function collectWebsite(ctx: Ctx): Promise<void> {
   for (const f of extractFounderNames(text, ctx.found.brandName)) ctx.found.founderHints.push({ ...f, source: "website_text", url: finalUrl });
 
   const allLinks = [...facts.links, ...facts.sameAs];
-  ctx.found.socials = { ...extractSocials(allLinks), ...ctx.found.socials };
+  for (const [k, v] of Object.entries(extractSocials(allLinks))) setHandle(ctx.found, k as SocialKey, v!, "site");
   ctx.found.people = [...new Set([...ctx.found.people, ...extractPeople(allLinks)])];
   const apps = extractAppIds(allLinks);
   ctx.found.appStoreIds = [...new Set([...ctx.found.appStoreIds, ...apps.apple])];
@@ -71,9 +80,9 @@ export async function collectWebsite(ctx: Ctx): Promise<void> {
   store.add({
     source: "website",
     kind: "observation",
-    title: `Linked channels: ${Object.keys(ctx.found.socials).join(", ") || "none found"}`,
+    title: `Linked channels: ${Object.keys(ctx.found.socials).filter(k => ctx.found.handleSources[k as SocialKey] === "site").join(", ") || "none found"}${Object.keys(ctx.found.socials).some(k => ctx.found.handleSources[k as SocialKey] === "override") ? ` (given with --handle: ${Object.keys(ctx.found.socials).filter(k => ctx.found.handleSources[k as SocialKey] === "override").join(", ")})` : ""}`,
     url: finalUrl,
-    data: { socials: ctx.found.socials, people: ctx.found.people, appStoreIds: ctx.found.appStoreIds, playIds: ctx.found.playIds },
+    data: { socials: ctx.found.socials, handleSources: ctx.found.handleSources, people: ctx.found.people, appStoreIds: ctx.found.appStoreIds, playIds: ctx.found.playIds },
   });
 
   const utms = extractUtms(facts.links);

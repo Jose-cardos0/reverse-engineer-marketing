@@ -25,7 +25,9 @@ export type SourceName =
   | "hackernews"
   | "producthunt"
   | "wikidata"
-  | "apple_ads";
+  | "apple_ads"
+  | "compliance"
+  | "vision";
 
 export type Channel =
   | "paid_meta"

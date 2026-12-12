@@ -1,5 +1,6 @@
 import { addContent, type Ctx } from "../context.js";
 import { clip, daysAgo } from "../http.js";
+import { resolveMetaPage } from "./accounts.js";
 
 export function adLibraryLinks(brand: string, domain?: string) {
   const q = encodeURIComponent(brand);
@@ -46,28 +47,12 @@ export function metaMedia(snap: any): { thumb?: string; video?: string } {
 
 async function metaAds(ctx: Ctx, brand: string, manual: string): Promise<void> {
   const sc = ctx.sc!;
-  const { store, found } = ctx;
+  const { store } = ctx;
   try {
-    const norm = (s: string) => String(s ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
-    const ig = found.socials.instagram?.toLowerCase();
-    const fb = found.socials.facebook?.toLowerCase();
-    const queries = [...new Set([brand, found.socials.instagram, ctx.target.domain?.split(".")[0]].filter(Boolean) as string[])];
-    let page: any = null;
-    let candidates: any[] = [];
-    for (const q of queries.slice(0, 2)) {
-      const search = await sc.get<any>("/v1/facebook/adLibrary/search/companies", { query: q });
-      candidates = (search?.searchResults ?? []) as any[];
-      page =
-        candidates.find(p => ig && p.ig_username?.toLowerCase() === ig) ??
-        candidates.find(p => fb && (p.page_alias?.toLowerCase() === fb || norm(p.page_alias) === norm(fb))) ??
-        candidates.find(p => norm(p.name) === norm(brand)) ??
-        null;
-      if (page) break;
-    }
-    if (!page) {
-      store.unknown({ channel: "paid_meta", reason: `No Meta page matched "${brand}" with confidence (candidates: ${candidates.slice(0, 4).map(p => p.name).join(", ") || "none"})`, manualCheck: manual });
-      return;
-    }
+    // One resolver for paid + social: the page whose Instagram the site links, or whose live ads point at the target.
+    const mp = await resolveMetaPage(ctx);
+    if (!mp) return; // resolveMetaPage recorded the Unknown
+    const page = { page_id: mp.id, name: mp.name, likes: mp.likes, ig_username: mp.ig, ig_followers: mp.igFollowers };
     // status=ALL: paused/finished campaigns are strategy too (the default is ACTIVE only).
     // Three samples: most-shown ever (the winners), newest, and what's live now.
     const [winners, all, activeOnly] = await Promise.all([
@@ -77,9 +62,12 @@ async function metaAds(ctx: Ctx, brand: string, manual: string): Promise<void> {
     ]);
     // Second page of the full library widens the sample (the first pages often overlap).
     const page2 = all?.cursor && sc.can(4) ? await sc.get<any>("/v1/facebook/adLibrary/company/ads", { pageId: page.page_id, status: "ALL", cursor: all.cursor }).catch(() => null) : null;
+    // Second page of ACTIVE too: the longest-running live ads sit at the end of the list, and those
+    // are the proven scaled winners worth copying. Only when there's budget to spare.
+    const activePage2 = activeOnly?.cursor && sc.can(5) ? await sc.get<any>("/v1/facebook/adLibrary/company/ads", { pageId: page.page_id, status: "ACTIVE", cursor: activeOnly.cursor }).catch(() => null) : null;
     const topIds = new Set(((winners?.results ?? []) as any[]).slice(0, 10).map(a => a.ad_archive_id));
     const seen = new Set<string>();
-    const ads = ([...(winners?.results ?? []), ...(all?.results ?? []), ...(page2?.results ?? []), ...(activeOnly?.results ?? [])] as any[]).filter(a => a?.ad_archive_id && !seen.has(a.ad_archive_id) && seen.add(a.ad_archive_id));
+    const ads = ([...(winners?.results ?? []), ...(all?.results ?? []), ...(page2?.results ?? []), ...(activeOnly?.results ?? []), ...(activePage2?.results ?? [])] as any[]).filter(a => a?.ad_archive_id && !seen.has(a.ad_archive_id) && seen.add(a.ad_archive_id));
 
     const total = Number(all?.searchResultsCount ?? ads.length);
     const activeTotal = Number(activeOnly?.searchResultsCount ?? ads.filter(a => a.is_active).length);
@@ -104,10 +92,10 @@ async function metaAds(ctx: Ctx, brand: string, manual: string): Promise<void> {
     const e = store.add({
       source: "meta_ads",
       kind: "observation",
-      title: `Meta ads: ${total} ads in library, ${activeTotal} active now${activeTotal === 0 && total ? ` (paused — last ran ${new Date(lastRan * 1000).toISOString().slice(0, 10)})` : ""}, ${ads.filter(a => a.start_date && daysAgo(a.start_date) <= 30).length} launched in last 30d (sample of ${ads.length})`,
+      title: `Meta ads: ${total} ads in library, ${activeTotal} active now${activeTotal === 0 && total ? ` (paused — last ran ${new Date(lastRan * 1000).toISOString().slice(0, 10)})` : ""}, ${ads.filter(a => a.start_date && daysAgo(a.start_date) <= 30).length} launched in last 30d (sample of ${ads.length})${mp.confirmed ? "" : ` — page "${mp.name}" matched by name only, confirm it's theirs`}`,
       url: `https://www.facebook.com/ads/library/?active_status=all&ad_type=all&country=ALL&view_all_page_id=${page.page_id}`,
       data: {
-        page: { id: page.page_id, name: page.name, likes: page.likes, igUsername: page.ig_username, igFollowers: page.ig_followers },
+        page: { id: page.page_id, name: page.name, likes: page.likes, igUsername: page.ig_username, igFollowers: page.ig_followers, matchedBy: mp.matchedBy, confirmed: mp.confirmed, samePageNames: ctx.found.namesakes },
         totalInLibrary: total,
         activeNow: activeTotal,
         sampled: ads.length,
@@ -171,6 +159,14 @@ async function googleAds(ctx: Ctx, manual: string): Promise<void> {
     const advertisers = tally(ads.map(a => a.advertiserName));
     const lastShown = ads.map(a => Date.parse(a.lastShown)).filter(Number.isFinite);
     const recent = lastShown.filter(t => Date.now() - t < 30 * 86_400_000).length;
+    // Google gives first/last shown per creative: the span is how long it's been proven, just like a Meta ad's run.
+    const gRunDays = (a: any) => {
+      const f = Date.parse(a.firstShown);
+      const l = Date.parse(a.lastShown);
+      return Number.isFinite(f) && Number.isFinite(l) ? Math.max(0, Math.round((l - f) / 86_400_000)) : 0;
+    };
+    const stillLive = (a: any) => Date.now() - Date.parse(a.lastShown) < 30 * 86_400_000;
+    const proven = [...ads].sort((x, y) => gRunDays(y) - gRunDays(x)).slice(0, 8).map(a => ({ advertiser: a.advertiserName, format: a.format, firstShown: a.firstShown?.slice(0, 10), lastShown: a.lastShown?.slice(0, 10), runningDays: gRunDays(a), active: stillLive(a), url: a.adUrl }));
     const ge = store.add({
       source: "google_ads",
       kind: "observation",
@@ -183,10 +179,12 @@ async function googleAds(ctx: Ctx, manual: string): Promise<void> {
         advertisers,
         note: Object.keys(advertisers).length > 1 ? "Multiple advertiser names bid on this domain — check for resellers, affiliates or agencies." : undefined,
         shownLast30d: recent,
-        sample: ads.slice(0, 8).map(a => ({ advertiser: a.advertiserName, format: a.format, firstShown: a.firstShown?.slice(0, 10), lastShown: a.lastShown?.slice(0, 10), url: a.adUrl, image: a.imageUrl })),
+        // Ads shown over the longest span are the proven search/display winners (same logic as Meta run-length).
+        longestRunning: proven,
+        sample: ads.slice(0, 8).map(a => ({ advertiser: a.advertiserName, format: a.format, firstShown: a.firstShown?.slice(0, 10), lastShown: a.lastShown?.slice(0, 10), runningDays: gRunDays(a), url: a.adUrl, image: a.imageUrl })),
       },
     });
-    addContent(ctx, ads.map(a => ({ id: `google:${a.creativeId}`, platform: "google_ads" as const, kind: "ad" as const, url: a.adUrl, title: `${a.format ?? "ad"} by ${a.advertiserName ?? "?"}`, thumb: a.imageUrl, author: a.advertiserName, date: a.firstShown?.slice(0, 10), status: Date.now() - Date.parse(a.lastShown) < 30 * 86_400_000 ? ("active" as const) : ("inactive" as const), tags: [a.format].filter(Boolean) })), ge.id);
+    addContent(ctx, ads.map(a => ({ id: `google:${a.creativeId}`, platform: "google_ads" as const, kind: "ad" as const, url: a.adUrl, title: `${a.format ?? "ad"} by ${a.advertiserName ?? "?"}`, thumb: a.imageUrl, author: a.advertiserName, date: a.firstShown?.slice(0, 10), status: stillLive(a) ? ("active" as const) : ("inactive" as const), metrics: { runningDays: gRunDays(a) }, tags: [a.format, gRunDays(a) >= 60 ? "proven (60d+)" : ""].filter(Boolean) as string[] })), ge.id);
   } catch (err) {
     store.unknown({ channel: "paid_google", reason: errMsg(err), manualCheck: manual });
   }
